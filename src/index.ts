@@ -23,6 +23,7 @@ import { hasNoMcpFlag } from "./commands.js";
 import { registerManagementTools } from "./register-tools.js";
 import { ServerManager, type ManagedServer } from "./server-manager.js";
 import { ToolBridge } from "./tool-bridge.js";
+import { toolTargets } from "./tool-readiness.js";
 import { ResourceBridge } from "./resource-bridge.js";
 import { ConnectionCoordinator } from "./connection-coordinator.js";
 import { CallbackServer } from "./callback-server.js";
@@ -203,6 +204,13 @@ export default async function (
     // earlier `before_agent_start` handler may have called `pi.setActiveTools(...)`, which Pi only
     // folds back into `systemPromptOptions.selectedTools` after all handlers finish.
     syncMcpServersPromptSection(event?.systemPromptOptions?.sections, manager, bridge, pi);
+  });
+  pi.on("tool_call", (event, ctx) => {
+    if (!manager.hasInFlight) return;
+    const signal = ctx.signal;
+    return signal?.aborted ? undefined : manager.waitForInFlight(
+      toolTargets(pi, manager, bridge, event), signal,
+    );
   });
   pi.on("tool_execution_end", normalizeActiveTools);
   pi.on("before_provider_request", (event) => bridge.orderPayloadTools(event.payload));

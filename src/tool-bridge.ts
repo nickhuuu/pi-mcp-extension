@@ -155,6 +155,8 @@ export class ToolBridge {
   private readonly serverToolNames = new Map<string, Set<string>>();
   /** Tracks which MCP server owns each registered Pi tool name. */
   private readonly toolOwners = new Map<string, string>();
+  // Preserved across reconnects, invalidated when a registration is removed or replaced.
+  private readonly registrations = new Map<string, symbol>();
   /** Latest `ToolDefinition` registered for each owned Pi tool name, used to hide stopped tools. */
   private readonly registeredDefinitions = new Map<string, ToolDefinition>();
   /**
@@ -240,6 +242,11 @@ export class ToolBridge {
    */
   setReloadShutdown(active: boolean): void {
     this.reloadShuttingDown = active;
+  }
+
+  /** Ownership outlives a transient disconnect, unlike the live client binding. */
+  getToolOwner(name: string): string | undefined {
+    return this.toolOwners.get(name);
   }
 
   /** Current configured tool prefix (e.g. `"mcp"`). */
@@ -505,6 +512,7 @@ export class ToolBridge {
 
   /** Remove all tools and ownership tracking for a server. */
   removeServerTools(serverName: string): void {
+    this.registrations.delete(serverName);
     this._bumpRefreshGeneration(serverName);
     this.serverTimeouts.delete(serverName);
     this.activeServers.delete(serverName);
@@ -539,6 +547,7 @@ export class ToolBridge {
     this.baseNameOwners.clear();
     this.baseNameCandidates.clear();
     this.collidedBaseServers.clear();
+    this.registrations.clear();
     this.toolOwners.clear();
     this.serverToolNames.clear();
     this.directToolNames.clear();
@@ -1014,15 +1023,18 @@ export class ToolBridge {
 
   private _registerTool(registration: RegisterToolParams): void {
     const { piName, serverName, tool, client, exposure, namespace } = registration;
+    const registrationId = this.registrations.get(serverName) ?? Symbol();
+    this.registrations.set(serverName, registrationId);
     const definition = createPiToolDefinition({
       piName,
       serverName,
       tool,
-      client,
+      // WHY: Pi resolves a direct tool before the tool_call hook. A reconnect while
+      // it waits must not send the first (and only) call to the captured old client.
+      client: () => this._callableClient(serverName, piName, tool.name, registrationId),
       exposure,
       namespace,
       getTimeoutMs: () => this.serverTimeouts.get(serverName) ?? this.settings.requestTimeoutMs,
-      assertCallable: () => this._assertToolCallable(serverName, piName, tool.name),
       // WHY: read the handler through `this` at call time — src/index.ts installs it after the
       // bridge is constructed, and it is the caller for every server, so it takes the name.
       onAuthError: (srv, err) => this.onAuthError?.(srv, err),
@@ -1033,7 +1045,9 @@ export class ToolBridge {
     this.pi.registerTool(definition);
   }
 
-  private _assertToolCallable(serverName: string, piName: string, toolName: string): void {
+  private _callableClient(
+    serverName: string, piName: string, toolName: string, registrationId: symbol,
+  ): Client {
     if (!this.activeServers.has(serverName)) {
       throw new McpError(
         `MCP server "${serverName}" is not connected`,
@@ -1043,13 +1057,16 @@ export class ToolBridge {
     }
     const currentRaw = this.rawToolNames.get(serverName)?.get(piName);
     const isHidden = this.registeredDefinitions.get(piName)?.exposure === "hidden";
-    if (this.toolOwners.get(piName) !== serverName || currentRaw !== toolName || isHidden) {
+    const binding = this.liveToolBindings.get(piName);
+    const replaced = this.registrations.get(serverName) !== registrationId || !binding;
+    if (replaced || this.toolOwners.get(piName) !== serverName || currentRaw !== toolName || isHidden) {
       throw new McpError(
         `Tool "${toolName}" is no longer available on MCP server "${serverName}"`,
         serverName,
         "tool",
       );
     }
+    return binding.client;
   }
 
   private _hideTool(piName: string, forgetDefinition: boolean): void {

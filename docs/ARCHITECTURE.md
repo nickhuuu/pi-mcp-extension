@@ -175,6 +175,15 @@ stateDiagram-v2
     end note
 ```
 
+A `tool_call` can arrive while a replacement client is still closing its predecessor.
+`ServerReadiness` tracks the handoff and the subsequent attempt by server **instance**.
+Only the current operation can release its slot. Calls observe a snapshot, with
+[one shared deadline](TOOL-EXPOSURE.md#connection-readiness--active-tool-policies)
+and no ownership of the connection. Pi may already hold a direct tool object, so
+dispatch rechecks the registration, owner, raw tool name and exposure before
+reading the live client. Removing the registration invalidates old objects even
+when the same name is reused.
+
 Failure handling is classified by a pure `classifyConnectFailure()` before it decides
 what to do:
 

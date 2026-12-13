@@ -308,3 +308,27 @@ export function collectReboundToolDefinitions<
   }
   return rebound;
 }
+
+/** Resolve Pi's codemode words against the same namespaces that discovery exposes. */
+export function reachedServerNames(
+  prefix: string,
+  peers: Iterable<string>,
+  words: readonly string[],
+  owner: (toolName: string) => string | undefined,
+): Set<string> {
+  const ids = resolveAllServerNamespaceIds(prefix, peers);
+  // WHY: a disambiguated namespace (my_srv_<hash>) starts with its peer's name.
+  // Prefer exact tool ownership, then the longest namespace at a component boundary.
+  const namespaces = [...ids].flatMap(([server, { name, aliases }]) =>
+    [name, ...aliases].map((alias) => ({ server, id: toScriptIdentifier(alias) })),
+  ).sort((a, b) => b.id.length - a.id.length);
+  const reached = new Set<string>();
+  for (const word of words) {
+    const key = toScriptIdentifier(word);
+    const server = owner(word) ?? namespaces.find(({ id }) =>
+      key === id || key.startsWith(`${id}_`),
+    )?.server;
+    if (server !== undefined) reached.add(server);
+  }
+  return reached;
+}

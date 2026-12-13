@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Tool discovery, resource reads and direct MCP calls now wait briefly for relevant servers already connecting or recovering. Waiting does not start a server or replay a call (#324).
+
 ## [1.16.15] - 2026-12-13
 
 ### Fixed

@@ -85,6 +85,19 @@ Active MCP tools keep one deterministic order across session starts, `/tree` nav
 
 ## Connection Readiness & Active Tool Policies
 
+During a reconnect or a new eager registration, `tool_call` waits for the relevant
+connections already in progress. Pi's `reachesTools` identifies the namespaces a
+`codemode` script may use; discovery across all tools waits for all pending servers.
+A resource request with a `server` and a direct tool wait only for that server.
+Without a reach hint (older Pi), resources and known direct owners still work.
+
+The whole wait is capped at 5 seconds, or the shortest effective request timeout
+among the matched servers if lower. Cancellation, failure, stop or replacement
+ends the corresponding wait. The hook never starts idle servers, retries a tool
+or changes which tools are visible. It cannot make Pi select a direct tool it
+had not yet registered. If discovery is still incomplete at the deadline, the
+normal tool behavior applies; the connection continues on its own.
+
 - **`mcp_status` accounting**: Reports `tools: { discovered, active, expected, inactiveDirect?, indirectFiltered? }`:
   - `discovered`: total tools registered for the server
   - `active`: tools currently active in Pi

@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1649,4 +1649,87 @@ describe("Issue #337: per-server config error isolation in SessionLifecycle", ()
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+/** Block exactly one tools/list at the bridge boundary, with a real stdio server underneath. */
+function holdDiscovery(t: TestContext, skip = 0) {
+  const refresh = ToolBridge.prototype.refreshTools;
+  let release!: () => void;
+  let entering!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entering = resolve; });
+  let first: Parameters<typeof refresh>[1] | undefined;
+  t.mock.method(ToolBridge.prototype, "refreshTools", async function (
+    this: ToolBridge, ...args: Parameters<typeof refresh>
+  ) {
+    first ??= args[1];
+    if (skip-- === 0) {
+      entering();
+      await gate;
+    }
+    await refresh.apply(this, args);
+  });
+  return { release, started, get first() { return first; } };
+}
+
+it("tool_search sees an eager registration already in discovery (#324)", async (t) => {
+  const harness = await createChangeHarness();
+  const { mockExt, ctx } = harness;
+  const { started, release } = holdDiscovery(t);
+  mockExt.tools.set("tool_search", {
+    name: "tool_search", description: "Search", reachesTools: () => "all",
+    execute: async () => ({ content: [{ type: "text", text: "" }] }),
+  });
+  try {
+    await mockExt.events.get("session_start")({}, ctx);
+    const servers = [serverEntry("new")];
+    harness.setRegistered(servers);
+    const changed = harness.emitChange(servers);
+    const held = await Promise.race([started.then(() => true), Promise.resolve(changed).then(() => false)]);
+    assert.ok(held, "the registration should be waiting on tools/list");
+    const hook = mockExt.events.get("tool_call");
+    const signal = new AbortController();
+    let reads = 0;
+    const visible = Promise.resolve(hook?.({ toolName: "tool_search", input: {} }, {
+      get signal() { reads += 1; return signal.signal; },
+    }))
+      .then(() => mockExt.tools.has("mcp_new_echo"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release();
+    await changed;
+    assert.equal(await visible, true);
+    assert.equal(reads, 1);
+  } finally {
+    release();
+    await harness.cleanup();
+  }
+});
+
+it("a selected tool spans teardown and the next discovery without sending on the old client (#324)", async (t) => {
+  const harness = await createChangeHarness({ servers: [serverEntry("srv")] });
+  const { mockExt, ctx } = harness;
+  const discovery = holdDiscovery(t, 1);
+  const { started, release } = discovery;
+  try {
+    await mockExt.events.get("session_start")({}, ctx);
+    const first = discovery.first;
+    assert.ok(first);
+    const selected = mockExt.tools.get("mcp_srv_echo");
+    const oldCalls = t.mock.method(first, "callTool");
+    first.onclose!();
+    let resumed = false;
+    const hook = Promise.resolve(mockExt.events.get("tool_call")({
+      toolName: selected.name, input: { message: "roundtrip" },
+    }, ctx)).then(() => { resumed = true; });
+    await started;
+    assert.equal(resumed, false);
+    release();
+    await hook;
+    const result = await selected.execute("c", { message: "roundtrip" });
+    assert.match(result.content[0].text, /roundtrip/);
+    assert.equal(oldCalls.mock.callCount(), 0);
+  } finally {
+    release();
+    await harness.cleanup();
+  }
 });

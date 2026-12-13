@@ -57,7 +57,7 @@ export interface CreatePiToolDefinitionOptions {
   piName: string;
   serverName: string;
   tool: McpToolDefinition;
-  client: Client;
+  client: Client | (() => Client);
   exposure: McpExposure;
   namespace: ToolNamespace;
   getTimeoutMs: () => number;
@@ -256,7 +256,7 @@ export function createPiToolDefinition(options: CreatePiToolDefinitionOptions): 
         return await executeMcpToolCall({
           serverName,
           toolName: tool.name,
-          client,
+          client: typeof client === "function" ? client() : client,
           params,
           timeoutMs: options.getTimeoutMs(),
           signal,

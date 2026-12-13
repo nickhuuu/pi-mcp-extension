@@ -25,6 +25,7 @@ import {
   type PendingAuthChallenge,
 } from "./auth-challenge.js";
 import type { ToolRefreshOptions } from "./tool-bridge.js";
+import { ServerReadiness, type ToolTargets } from "./tool-readiness.js";
 import { redactSecrets } from "./secret-redaction.js";
 import { sanitizeTerminalText } from "./terminal-text.js";
 import { describeError, sanitizeLogText } from "./debug-log-format.js";
@@ -140,6 +141,7 @@ interface ConnectFailureContext {
 
 export class ServerManager {
   private readonly servers = new Map<string, ManagedServer>();
+  private readonly readiness = new ServerReadiness();
   private settings: Settings;
   private onToolRefresh: ToolRefreshCallback | null = null;
   private onResourceListChanged: ((name: string) => void) | null = null;
@@ -243,6 +245,15 @@ export class ServerManager {
 
   getAllServers(): ManagedServer[] {
     return Array.from(this.servers.values());
+  }
+
+  get hasInFlight(): boolean {
+    return this.readiness.pending;
+  }
+
+  /** Observe only existing work. Failure is reported by the connect path, not by a waiting tool. */
+  waitForInFlight(targets: ToolTargets, signal?: AbortSignal): Promise<void> {
+    return this.readiness.wait(targets, signal, this.settings.requestTimeoutMs);
   }
 
   getReadyServers(): ManagedServer[] {
@@ -361,11 +372,13 @@ export class ServerManager {
     const controller = new AbortController();
     server.controller = controller;
     this._setState(server, "starting");
+    const finish = this.readiness.begin(server);
     const attempt = this._connect(server, cwd, controller.signal);
     server.attempt = attempt;
     try {
       await attempt;
     } finally {
+      finish();
       if (server.attempt === attempt) {
         server.attempt = undefined;
       }
@@ -389,6 +402,7 @@ export class ServerManager {
 
   /** Add or replace a stopped server entry in the manager. */
   setServer(name: string, serverConfig: ServerConfig): void {
+    this.readiness.stop(this.servers.get(name));
     this.servers.set(name, {
       name,
       config: serverConfig,
@@ -426,6 +440,7 @@ export class ServerManager {
    */
   rebuildServers(config: McpConfig): void {
     this.settings = config.settings;
+    this.servers.forEach((server) => this.readiness.stop(server));
     this.servers.clear();
     for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
       this.setServer(name, serverConfig);
@@ -952,31 +967,35 @@ export class ServerManager {
 
   /** Tear down a server that died or stopped responding, then reconnect. */
   private async _recover(server: ManagedServer, cwd: string): Promise<void> {
+    const finish = this.readiness.begin(server);
     const recoveryGeneration = (server.generation ?? 0) + 1;
-    await this._shutdown(server);
-    if (server.generation === recoveryGeneration) {
-      // An external stop during cleanup increments the generation again.
-      queueMicrotask(() => {
-        if (server.generation !== recoveryGeneration) return;
-        void this.startServer(server.name, cwd).catch((err) => {
-          if (err instanceof AuthCancelledError) return;
-          const error = err instanceof Error ? err : new Error(String(err));
-          server.lastError = error;
-          const { kind, message } = describeError(err);
-          reportDiagnostic({
-            level: "error",
-            event: "server.recovery_failed",
-            server: server.name,
-            message: `Background recovery failed for ${server.name}: ${message}`,
-            fields: { kind },
-          });
-          this.onRecoveryFailed?.(server.name, error);
+    try {
+      await this._shutdown(server, true);
+      // WHY: preserve the reconnect microtask boundary. A stop during teardown or
+      // a registration replaced under the same name must cancel this handoff.
+      await Promise.resolve();
+      if (server.generation !== recoveryGeneration || this.servers.get(server.name) !== server) return;
+      void this.startServer(server.name, cwd).catch((err) => {
+        if (err instanceof AuthCancelledError) return;
+        const error = err instanceof Error ? err : new Error(String(err));
+        server.lastError = error;
+        const { kind, message } = describeError(err);
+        reportDiagnostic({
+          level: "error",
+          event: "server.recovery_failed",
+          server: server.name,
+          message: `Background recovery failed for ${server.name}: ${message}`,
+          fields: { kind },
         });
+        this.onRecoveryFailed?.(server.name, error);
       });
+    } finally {
+      finish();
     }
   }
 
-  private async _shutdown(server: ManagedServer): Promise<void> {
+  private async _shutdown(server: ManagedServer, recovering = false): Promise<void> {
+    if (!recovering) this.readiness.stop(server);
     server.controller?.abort();
     server.controller = undefined;
     server.attempt = undefined;
