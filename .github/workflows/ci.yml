@@ -1,13 +1,13 @@
 name: CI
 
+# Fork-only preflight. Never merge this workflow into the candidate branch.
 on:
-  push:
-    branches: [main]
-  # WHY: no `branches:` filter. Stacked PRs (AGENTS.md -> Commits & release) target another
-  # PR's branch, not `main`, and must be checked before they land on `main` one by one.
-  pull_request:
-  merge_group:
   workflow_dispatch:
+
+env:
+  EXPECTED_COMMIT: 'c92bec2519b4e69a2e6bbce9a380ba283137653e'
+  EXPECTED_TREE: '130c791b2841983bbc32e7f9c7edecb6a06e3ff0'
+  EXPECTED_BASE: '6b3ade29cf939ab8764eaf4a2973214a3e826de6'
 
 # Least privilege for every job: this workflow only reads the repository.
 permissions:
@@ -15,8 +15,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # Cancel superseded PR runs; never cancel runs on `main` so every merged commit gets a result.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -24,7 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # WHY: required for the Qlty coverage upload to authenticate over OIDC (no token secret)
     timeout-minutes: 15
     strategy:
       # Let every Node version finish so a failure shows whether it's version-specific.
@@ -34,7 +32,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.EXPECTED_COMMIT }}
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Verify the frozen candidate, not the workflow branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'nickhuuu/pi-mcp-extension'
+          test "$GITHUB_REF" = 'refs/heads/verify/pi324-130c791b'
+          actual_commit="$(git rev-parse HEAD)"
+          actual_tree="$(git rev-parse 'HEAD^{tree}')"
+          actual_parent="$(git show -s --format=%P HEAD)"
+          printf 'workflow=%s candidate=%s tree=%s parent=%s\n' "$GITHUB_SHA" "$actual_commit" "$actual_tree" "$actual_parent"
+          test "$actual_commit" = "$EXPECTED_COMMIT"
+          test "$actual_tree" = "$EXPECTED_TREE"
+          test "$actual_parent" = "$EXPECTED_BASE"
+          git diff --exit-code --quiet HEAD --
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -65,20 +80,6 @@ jobs:
         if: matrix.node-version == 22
         run: npm run test:coverage
 
-      - name: Upload coverage to Qlty
-        # WHY: Run only on the Node 22 leg where test:coverage generates lcov.info,
-        # and skip on fork PRs where GitHub provides no OIDC token.
-        if: matrix.node-version == 22 && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
-        with:
-          oidc: true
-          files: lcov.info
-          format: lcov
-          # WHY: harmless when the reporter writes repository-relative paths; strips the
-          # runner workspace if it ever writes absolute ones, which Qlty would reject.
-          strip-prefix: ${{ github.workspace }}
-          skip-errors: true
-
       - name: Test
         if: matrix.node-version != 22
         run: npm test
@@ -100,7 +101,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.EXPECTED_COMMIT }}
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Verify the frozen candidate, not the workflow branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'nickhuuu/pi-mcp-extension'
+          test "$GITHUB_REF" = 'refs/heads/verify/pi324-130c791b'
+          actual_commit="$(git rev-parse HEAD)"
+          actual_tree="$(git rev-parse 'HEAD^{tree}')"
+          actual_parent="$(git show -s --format=%P HEAD)"
+          printf 'workflow=%s candidate=%s tree=%s parent=%s\n' "$GITHUB_SHA" "$actual_commit" "$actual_tree" "$actual_parent"
+          test "$actual_commit" = "$EXPECTED_COMMIT"
+          test "$actual_tree" = "$EXPECTED_TREE"
+          test "$actual_parent" = "$EXPECTED_BASE"
+          git diff --exit-code --quiet HEAD --
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
